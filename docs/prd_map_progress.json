@@ -1,0 +1,91 @@
+{
+  "project": "Webhooks de mudança de status de pedidos",
+  "version": "1.0",
+  "lang": "pt-BR",
+  "prdPath": "docs/PRD.md",
+  "updatedAt": "2026-12-24T21:52:56Z",
+  "features": [
+    {
+      "id": "F01",
+      "name": "Mudança de status e estoque",
+      "status": "done",
+      "wave": 1,
+      "priority": 1,
+      "specPath": "",
+      "updatedAt": "2026-12-23T00:15:41Z",
+      "note": "Implementada em src/modules/orders/order.service.ts e src/modules/orders/order.status.ts, com cenários em tests/orders.test.ts. A publicação de webhooks pertence a F04."
+    },
+    {
+      "id": "F02",
+      "name": "Gestão de endpoints e filtros",
+      "status": "todo",
+      "wave": 1,
+      "priority": 1,
+      "specPath": "",
+      "updatedAt": "2026-12-24T21:52:56Z",
+      "note": "O JWT em src/middlewares/auth.middleware.ts identifica o usuário. O ADR-007 exige vínculo explícito com um único tenant por conta e papéis atribuídos exclusivamente pela equipe de Segurança. O CRUD de webhooks ainda não existe. RF04 e RF05 distinguem edição, pausa reversível e remoção do cadastro."
+    },
+    {
+      "id": "F03",
+      "name": "Rotação de segredo",
+      "status": "todo",
+      "wave": 2,
+      "priority": 1,
+      "specPath": "",
+      "updatedAt": "2026-12-24T21:25:54Z",
+      "note": "RF06 (ADR-004 e ADR-007). Rotação planejada por OPERATOR ou ADMIN com janela de 24 h. Emergência exclusiva de ADMIN do tenant revoga imediatamente todas as chaves anteriores do endpoint. Auditar ambas as modalidades sem expor segredos."
+    },
+    {
+      "id": "F04",
+      "name": "Publicação e registro da transição",
+      "status": "todo",
+      "wave": 2,
+      "priority": 1,
+      "specPath": "",
+      "updatedAt": "2026-12-24T21:52:56Z",
+      "note": "RF07 e RF08 (ADR-008). Publicar apenas para endpoints ativos na transição. Manter o UUID, o corpo e o vínculo ao cadastro original. A reativação não cria eventos retroativos."
+    },
+    {
+      "id": "F05",
+      "name": "Entrega assinada",
+      "status": "todo",
+      "wave": 3,
+      "priority": 1,
+      "specPath": "",
+      "updatedAt": "2026-12-24T21:52:56Z",
+      "note": "RF09, RF10 e RF11 (ADR-002, ADR-004 e ADR-005). Usar X-Signature com duas assinaturas v1 durante a troca planejada e uma nos demais casos. Consultar a URL e as chaves vigentes a cada envio do mesmo cadastro. Pausar se inativo e retomar automaticamente as pendências elegíveis na reativação. Enviar PROCESSING assim que elegível, mantendo os retries de PAID. O receptor deduplica por event_id e trata avisos tardios sem regredir o estado de cada par (customer_id, order_id)."
+    },
+    {
+      "id": "F06",
+      "name": "Retentativas e fila de falhas",
+      "status": "todo",
+      "wave": 4,
+      "priority": 1,
+      "specPath": "",
+      "updatedAt": "2026-12-24T21:52:56Z",
+      "note": "RF12, RF13 e RF17 (ADR-003 e ADR-007). Até 6 envios automáticos em 14 h 36 min de espera e 1 retry extra por evento em espera, solicitado por ADMIN do tenant a partir de 3 h da primeira falha. Falha manual mantém o agendamento. Só 2xx confirma a entrega. Demais respostas seguem a janela, sem redirecionamento. Pausas preservam horários e contadores. DLQ na sexta falha automática ou na remoção do endpoint, inclusive para pendências pausadas."
+    },
+    {
+      "id": "F07",
+      "name": "Histórico de entregas",
+      "status": "todo",
+      "wave": 4,
+      "priority": 2,
+      "specPath": "",
+      "updatedAt": "2026-12-23T00:15:41Z",
+      "note": "A consulta do histórico depende da autorização por cliente."
+    },
+    {
+      "id": "F08",
+      "name": "Replay administrativo",
+      "status": "todo",
+      "wave": 5,
+      "priority": 2,
+      "specPath": "",
+      "updatedAt": "2026-12-24T21:52:56Z",
+      "note": "Replay restrito a ADMIN do tenant da entrada, com papel atribuído por Segurança. O cadastro atual em src/modules/auth/auth.schemas.ts ainda aceita ADMIN. RF15 e ADR-005 preservam o UUID e o corpo original no replay da DLQ. Usar a URL vigente, aguardar reativação se inativo e manter a entrada na DLQ se removido."
+    }
+  ],
+  "decisions": [],
+  "notes": "Escopo de docs/RFC.md. As seis questões da revisão foram resolvidas. Volume e retenção permanecem adiados na seção 7 do PRD. A primeira onda inclui a transição de pedidos já existente."
+}
