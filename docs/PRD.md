@@ -1,631 +1,196 @@
-# Webhooks de mudança de status de pedidos
+# PRD — Sistema de Webhooks de Notificação de Pedidos
 
-## 1. Resumo executivo e contexto
+## 1. Resumo e contexto da feature
 
-Atlas Comercial, MaxDistribuição e Nova Cargo consultam repetidamente
-`GET /api/v1/orders` para descobrir o que mudou. Os três clientes B2B
-[aceitam receber o aviso em menos de 10 segundos](../TRANSCRICAO.md#L18-L28).
-A Atlas sinalizou risco de migração para um concorrente. Para reduzir o custo
-das consultas e o tempo de reação, o sistema de gestão de pedidos (OMS)
-passará a avisar cada cliente sobre as mudanças de seu interesse.
+O Order Management System (OMS) opera em produção gerenciando clientes, produtos e o ciclo de vida transacional de pedidos em MySQL via Prisma, mas atualmente não dispõe de notificações assíncronas, filas ou webhooks. Três clientes B2B estratégicos — **Atlas Comercial, MaxDistribuição e Nova Cargo** — solicitaram notificações em tempo real (latência aceita abaixo de **10 segundos**) sempre que o status dos seus pedidos mudar ([TRANSCRICAO.md](../TRANSCRICAO.md#L18-L28)).
 
-O cliente cadastra uma URL HTTPS pela API e escolhe os status que quer
-acompanhar. Por exemplo, uma integração de logística pode assinar apenas
-`SHIPPED` e `DELIVERED`. Quando o pedido passa para `SHIPPED`, o OMS registra
-o aviso junto com a mudança e o envia depois, com assinatura verificável.
-Se o receptor estiver fora do ar, o pedido continua confirmado e a equipe
-pode acompanhar as tentativas e recuperar falhas.
+Esta feature introduz um **Sistema de Webhooks de Notificação de Pedidos** exclusivamente de saída (*outbound*, do OMS para os clientes). Pela API autenticada do OMS, cada cliente cadastra endpoints HTTPS e escolhe quais status de pedido deseja acompanhar. Sempre que um pedido transita de status, o OMS registra o evento de forma atômica junto à mudança e o entrega assincronamente com assinatura verificável, retentativas automáticas, histórico consultável e reprocessamento administrativo de falhas.
 
-Este PRD adota o escopo da [RFC em revisão](RFC.md). Os oito ADRs registram
-as decisões aceitas. O [FDD](FDD.md) identifica as hipóteses técnicas
-que a equipe ainda precisa validar.
+A proposta arquitetural e as questões em aberto constam no [RFC](RFC.md); as decisões fechadas na reunião técnica estão nos [8 ADRs](adrs/README.md); e a especificação técnica detalhada de implementação está no [FDD](FDD.md).
 
-## 2. Problema e oportunidade
+## 2. Problema e motivação
 
-| Problema | Consequência para o cliente | Oportunidade |
+| Problema atual | Impacto no cliente e no negócio | Oportunidade com webhooks |
 | --- | --- | --- |
-| **Consultas repetidas** | Para descobrir um envio mais cedo, o cliente precisa consultar a lista com mais frequência, inclusive quando nada mudou. | Avisar somente os destinos que assinam o novo status. Manter a consulta de detalhes sob demanda. |
-| **Mudanças rápidas** | Entre duas consultas, o pedido pode passar de pago a enviado. O estado atual sozinho não descreve as etapas intermediárias. | Preservar o estado anterior, o novo e a hora de cada mudança assinada. |
-| **Receptor indisponível** | Esperar pela integração pode atrasar a operação de pedidos. Perder o aviso exige reconciliação manual. | Registrar o compromisso de entrega junto com o pedido e recuperar falhas de forma assíncrona. |
-| **Confirmação perdida** | O receptor pode registrar o pagamento e receber o mesmo aviso de novo. | Identificar e assinar cada evento, permitir a deduplicação e mostrar o resultado das tentativas. |
+| **Polling contínuo em `GET /orders`** | Clientes consultam a listagem periodicamente mesmo sem alterações, encarecendo e atrasando suas integrações ([09:00 Marcos](../TRANSCRICAO.md#L18)). | Notificar proativamente apenas os endpoints interessados em cada mudança de status. |
+| **Risco comercial imediato (churn)** | A Atlas Comercial sinalizou possibilidade de migrar para um concorrente caso a solução não seja entregue até o fim do prazo comercial (fim de novembro / trimestre) ([09:00](../TRANSCRICAO.md#L18), [09:45 Marcos](../TRANSCRICAO.md#L270)). | Entregar a solução na estimativa de 3 sprints com revisão de segurança incluída. |
+| **Perda de visibilidade de transições rápidas** | Consultas esporádicas mostram apenas o estado atual, podendo ocultar etapas intermediárias. | Registrar um snapshot enxuto de cada transição no instante em que ocorre. |
+| **Acoplamento a sistemas externos instáveis** | Disparar chamadas HTTP dentro da mudança de status travaria pedidos e estoque caso um cliente ficasse lento ou indisponível ([09:04 Bruno](../TRANSCRICAO.md#L32-L36)). | Desacoplar entrega via outbox transacional, worker independente, backoff exponencial e DLQ. |
 
 ## 3. Público-alvo e cenários de uso
 
-**Responsável pela integração do cliente B2B**
-- Configura destinos e filtros em nome de um cliente autorizado.
-- Planeja a troca do segredo sem interromper a integração e investiga entregas pelo histórico.
-- Consulta `GET /api/v1/orders/:id` quando precisa de itens ou do estado atual.
-
-**Equipe que mantém o sistema receptor**
-- Usa o aviso de expedição para atualizar o acompanhamento do pedido.
-- Verifica a assinatura antes de aceitar a mensagem.
-- Reconhece um aviso repetido sem executar duas vezes a mesma ação.
-
-**Administrador do OMS**
-- Em caso de vazamento, revoga as chaves do endpoint e coordena a atualização com o receptor.
-- Solicita uma tentativa extra quando o destino volta durante a espera.
-- Investiga falhas que esgotaram as tentativas automáticas.
-- Solicita o reenvio depois que o destino se recupera.
-- Presta contas de quem autorizou cada reprocessamento.
-
-### Perfil de uso
-
-As equipes integram sistemas por API. Em um incidente, precisam distinguir
-o pedido, o cadastro de destino e o evento. Um mesmo pedido pode gerar
-vários eventos, e um evento pode exigir várias tentativas de entrega.
+- **Clientes B2B e seus representantes integradores (Atlas Comercial, MaxDistribuição, Nova Cargo e futuros clientes):**
+  - Cadastram, listam, editam e removem endpoints HTTPS via API autenticada do OMS, filtrando apenas os status de interesse (ex.: `SHIPPED` e `DELIVERED`).
+  - Rotacionam secrets pela API com janela de 24 horas para migrar credenciais sem downtime.
+  - Consultam o histórico das últimas 100 entregas para depurar falhas e consultam `GET /orders/:id` quando precisam dos itens detalhados do pedido.
+- **Sistemas receptores dos clientes:**
+  - Recebem requisições HTTPS de `order.status_changed`, verificam autenticidade/integridade via HMAC-SHA256 (`X-Signature`) usando `X-Webhook-Id` e deduplicam eventuais repetições por `X-Event-Id`.
+- **Operadores e Administradores do OMS:**
+  - Operadores continuam executando mudanças de status de pedidos sem degradação causada por falhas externas e podem gerenciar configurações de webhooks nesta fase inicial.
+  - Administradores (`ADMIN`) investigam falhas permanentes na DLQ e acionam o replay manual com registro de auditoria.
 
 ## 4. Objetivos e métricas de sucesso
 
-| Objetivo | Métrica e meta | Como verificar |
+| Objetivo | Métrica e meta quantitativa | Origem / forma de validação |
 | --- | --- | --- |
-| **Reduzir** o tempo de descoberta | Menos de **10 s** do commit à primeira chegada ao receptor saudável no fluxo normal. | Sincronizar relógios e correlacionar pelo UUID. Reportar p95, p99, máximo e eventos sem chegada separadamente. Uma ausência não conta como sucesso. |
-| **Preservar** a consistência do pedido | 0 notificações devidas ausentes após confirmação e 0 eventos de transações revertidas. | Comparar transições e destinos elegíveis com os avisos persistidos, inclusive sob falha de gravação. |
-| **Isolar** os clientes | 0 leituras, alterações ou entregas cruzadas nos testes com 2 clientes. | Alternar usuários, identificadores e filtros. Conferir também histórico e rotação. |
-| **Evitar** efeitos duplicados | 1 efeito para 2 recebimentos do mesmo evento no receptor de referência. | Simular perda da primeira resposta e deduplicar pelo identificador do evento. |
-| **Recuperar** falhas com rastreabilidade | 100% das pendências encerradas por esgotamento ou remoção ficam registradas na DLQ e 100% das solicitações aceitas de retry manual e replay identificam o administrador. | Conciliar falhas finais, registros da fila de falhas e auditoria no ensaio de recuperação. |
+| **Entregar notificações em "tempo real"** | Latência **< 10 segundos** entre o commit da mudança de status e o recebimento pelo receptor saudável em operação normal. | Meta direta dos clientes ([09:02 Marcos](../TRANSCRICAO.md#L22)); validação em testes ponta a ponta medindo commit → entrega. |
+| **Garantir consistência transacional de pedidos** | **0** mudanças de status confirmadas sem evento devido na outbox e **0** eventos publicados para transações revertidas. | Requisito de atomicidade ([09:06 Diego](../TRANSCRICAO.md#L48), [09:40 Bruno](../TRANSCRICAO.md#L238)); validação com testes de falha injetada. |
+| **Garantir confiabilidade de entrega** | **100%** dos eventos que esgotam o limite de retries preservados na DLQ com payload, motivo e timestamp; **100%** dos replays administrativos auditados com o ator `ADMIN`. | Requisitos de DLQ e auditoria ([09:18 Diego](../TRANSCRICAO.md#L110), [09:36 Sofia](../TRANSCRICAO.md#L210)). |
+| **Evitar efeitos duplicados em reentregas** | **1** efeito aplicado para **2** recebimentos do mesmo `X-Event-Id` em receptor idempotente. | Garantia *at-least-once* ([09:24–09:26 Diego/Larissa](../TRANSCRICAO.md#L146-L158)). |
+| **Reduzir polling dos clientes** | Redução observada de chamadas a `GET /orders` por cliente após adesão aos webhooks *(sem meta percentual fixa definida na reunião)*. | Acompanhamento comparativo pré e pós-adoção junto aos clientes piloto ([09:00 Marcos](../TRANSCRICAO.md#L18)). |
 
-A meta de tempo vem dos clientes. As demais medidas traduzem as garantias
-em verificações de aceite. Para avaliar a redução das consultas, comparar
-chamadas de listagem por pedido antes e depois da adesão de cada cliente.
-A reunião não fixou uma meta percentual de redução nem um percentil contratual.
+## 5. Escopo
 
-## 5. Histórias de usuário
+### 5.1 Escopo incluído
+- Notificações **de saída (*outbound*)** para eventos `order.status_changed` disparados na mudança de status de pedidos.
+- API autenticada para cadastro, listagem, edição, remoção, filtro por status, rotação de secret (grace period de 24 h) e consulta das últimas 100 entregas por endpoint.
+- Persistência transacional em `webhook_outbox` (snapshot enxuto sem `items`, limite de 64 KB), processamento por worker separado em polling de 2 s, assinatura HMAC-SHA256 por endpoint, timeout de 10 s, retry com backoff exponencial (`1m/5m/30m/2h/12h`), DLQ em `webhook_dead_letter` e replay manual por `ADMIN` com auditoria.
+- Documentação no portal de desenvolvedor orientando os clientes sobre integração via API e deduplicação por `X-Event-Id` ([09:26](../TRANSCRICAO.md#L156), [09:40 Marcos](../TRANSCRICAO.md#L236)).
 
-### F01. Mudança de status e estoque
+### 5.2 Fora de escopo
+Explicitamente descartados ou adiados durante a reunião técnica:
+- **Alertas por e-mail ao cliente em caso de falhas consecutivas** — adiado para fase futura ([09:37–09:38 Larissa/Marcos](../TRANSCRICAO.md#L218-L222)).
+- **Dashboard / painel visual para o cliente gerenciar webhooks** — fora desta fase; gestão será apenas via API e o painel ficará sob responsabilidade futura do time de frontend ([09:39–09:40 Marcos/Larissa](../TRANSCRICAO.md#L232-L234)).
+- **Webhooks de entrada (*inbound*)** — clientes apenas recebem notificações ([09:02–09:03 Sofia/Marcos](../TRANSCRICAO.md#L24-L28)).
+- **Envio da lista de `items` no payload do webhook** — omitido para manter payload enxuto; clientes consultam `GET /orders/:id` se precisarem de detalhes ([09:43 Diego](../TRANSCRICAO.md#L256)).
+- **Rate limiting de envio por cliente** — não entra agora; a equipe decidiu observar o uso em produção antes de decidir ([09:38–09:39 Diego/Larissa](../TRANSCRICAO.md#L224-L230)).
+- **Política de arquivamento/retenção da outbox** — sugestão de arquivar após ~30 dias ficou explicitamente fora do escopo desta feature ([09:08 Diego](../TRANSCRICAO.md#L56)).
+- **Abordagens técnicas descartadas:** chamadas HTTP síncronas na transação de pedidos, Redis Streams, triggers de banco para notificar o worker, entrega *exactly-once*, garantia de ordenação global, múltiplos workers em paralelo, retries indefinidos e limite de apenas 3 tentativas ([RFC — Alternativas consideradas](RFC.md#alternativas-consideradas)).
 
-- Como operador, quero confirmar o pagamento e consultar o histórico para verificar a mudança e o débito de estoque.
-- Como operador, quero cancelar um pedido já pago antes da expedição para repor as unidades reservadas.
+## 6. Requisitos funcionais
 
-### F02. Gestão de endpoints e filtros
+As capacidades abaixo organizam o produto em 8 blocos funcionais (`F01` existente no OMS; `F02`–`F08` novos):
 
-- Como responsável pela integração, quero cadastrar um destino para expedições e entregas e outro para pagamentos.
-- Como operador autorizado, quero listar, editar, desativar ou remover um cadastro sem alterar os demais.
+### F01. Mudança de status e controle de estoque *(existente no OMS)*
+- **RF01:** Preservar intacto o fluxo de transição de status (`PENDING → PAID → PROCESSING → SHIPPED → DELIVERED`, com cancelamento a partir dos três primeiros estados), o débito/reposição transacional de estoque e a auditoria em `order_status_history` em `PATCH /api/v1/orders/:id/status` ([`order.status.ts`](../src/modules/orders/order.status.ts), [`order.service.ts`](../src/modules/orders/order.service.ts#L126-L179)).
 
-### F03. Rotação de segredo
+### F02. Gestão de endpoints e filtros de eventos
+- **RF02:** Permitir cadastrar endpoint de webhook via `POST` autenticado com JWT, recebendo `customer_id` (no path ou body), URL HTTPS obrigatória e lista de status de destino que deseja assinar; o OMS gera uma secret única por endpoint e a devolve na criação ([09:21](../TRANSCRICAO.md#L126-L128), [09:23](../TRANSCRICAO.md#L138), [09:31–09:33](../TRANSCRICAO.md#L184-L194)).
+- **RF03:** Permitir listar via `GET` os webhooks cadastrados de um cliente, sem expor as secrets ([09:33 Bruno](../TRANSCRICAO.md#L192)).
+- **RF04:** Permitir editar via `PATCH` a configuração de um webhook (URL HTTPS, filtro de status e estado ativo) ([09:21 Bruno](../TRANSCRICAO.md#L128), [09:33 Bruno](../TRANSCRICAO.md#L192)).
+- **RF05:** Permitir remover via `DELETE` um webhook cadastrado ([09:33 Bruno](../TRANSCRICAO.md#L192)).
 
-- Como responsável pela integração, quero planejar a troca da credencial e ter 24 h para migrar o receptor.
-- Como administrador do tenant, quero revogar imediatamente as chaves comprometidas de um endpoint sem afetar os demais.
+### F03. Rotação de secret por endpoint
+- **RF06:** Disponibilizar endpoint na API para rotacionar a secret de um webhook específico, mantendo a secret anterior e a nova válidas em paralelo por **24 horas** (grace period) para migração do receptor e invalidando a anterior após esse prazo ([09:21–09:22 Sofia](../TRANSCRICAO.md#L130-L134)).
 
-### F04. Publicação e registro da transição
+### F04. Publicação transacional e snapshot do evento
+- **RF07:** Na mudança de status do pedido, filtrar os webhooks ativos do cliente pelo novo status (`toStatus`) e gravar as notificações devidas na `webhook_outbox` dentro da mesma transação SQL; sem interessados, não gravar linhas; em caso de falha na inserção, reverter toda a transação ([09:06 Diego](../TRANSCRICAO.md#L48), [09:33–09:34 Marcos/Bruno](../TRANSCRICAO.md#L194-L200), [09:40–09:41 Bruno/Diego](../TRANSCRICAO.md#L238-L244)).
+- **RF08:** Persistir o snapshot JSON já renderizado na inserção na outbox com ID UUID, contendo `event_id`, `event_type` (`order.status_changed`), `timestamp` ISO 8601, `order_id`, `order_number`, `from_status`, `to_status`, `customer_id` e `total_cents`, omitindo `items` ([09:43 Diego](../TRANSCRICAO.md#L256), [09:51–09:52 Larissa/Diego/Bruno](../TRANSCRICAO.md#L304-L314)).
 
-- Como integrador, quero receber o aviso de pagamento com os dados da época mesmo que o pedido já tenha sido enviado.
-- Como operador, quero saber se a mudança falhou antes de assumir que os avisos foram registrados.
+### F05. Entrega assíncrona assinada e at-least-once
+- **RF09:** Processar eventos pendentes da outbox por meio de um worker em processo Node.js separado da API, consultando em polling a cada **2 segundos** os eventos mais antigos em lotes pequenos (single-worker, ordenação implícita por `order_id`) ([09:08–09:13 Diego/Larissa](../TRANSCRICAO.md#L56-L86)).
+- **RF10:** Enviar cada evento via `POST` HTTPS com assinatura **HMAC-SHA256** sobre o corpo da requisição e cabeçalhos `Content-Type: application/json`, `X-Event-Id`, `X-Webhook-Id`, `X-Timestamp` e `X-Signature` ([09:20–09:23 Sofia](../TRANSCRICAO.md#L120-L138), [09:44–09:45 Diego/Sofia](../TRANSCRICAO.md#L262-L266)).
+- **RF11:** Garantir entrega ***at-least-once*** preservando o mesmo `X-Event-Id` (UUID) em todas as tentativas do evento, permitindo deduplicação pelo sistema receptor ([09:24–09:26 Diego/Larissa](../TRANSCRICAO.md#L146-L158)).
 
-### F05. Entrega assinada
-
-- Como mantenedor do receptor, quero conferir o destino, a assinatura e o UUID antes de aplicar a mudança uma única vez.
-- Como integrador, quero identificar a qual pedido pertence um pagamento tardio para preservar o estado mais recente de cada pedido.
-
-### F06. Retentativas e fila de falhas
-
-- Como integrador, quero que o OMS tente novamente após uma indisponibilidade temporária e preserve o aviso se a falha persistir.
-- Como administrador do tenant, quero solicitar uma tentativa extra quando o receptor voltar após 3 h para evitar esperar pelo próximo envio automático.
+### F06. Retentativas com backoff e Dead Letter Queue (DLQ)
+- **RF12:** Tratar chamadas que não respondam em **10 segundos** como falha e aplicar política de retry com backoff exponencial de **1m / 5m / 30m / 2h / 12h** com teto de **5 tentativas** conforme registrado na reunião ([09:15–09:17 Diego/Larissa](../TRANSCRICAO.md#L92-L108), [09:42 Diego](../TRANSCRICAO.md#L250), [09:48 Larissa](../TRANSCRICAO.md#L282)).
+- **RF13:** Ao esgotar as tentativas, mover o evento para a tabela separada `webhook_dead_letter` preservando payload, motivo da falha e timestamp ([09:15](../TRANSCRICAO.md#L92), [09:18 Diego](../TRANSCRICAO.md#L110)).
 
 ### F07. Histórico de entregas
+- **RF14:** Disponibilizar consulta das **últimas 100 entregas** de um webhook (`GET /webhooks/:id/deliveries`) exibindo sucesso/falha, payload enviado, resposta recebida e tempo de resposta ([09:34 Marcos](../TRANSCRICAO.md#L202)).
 
-- Como operador autorizado, quero consultar o conteúdo enviado, a resposta e a duração para descobrir por que o receptor não atualizou o pedido.
+### F08. Replay administrativo e auditoria
+- **RF15:** Disponibilizar endpoint administrativo (`POST /admin/webhooks/dead-letter/:id/replay`) restrito à role `ADMIN` (reaproveitando `requireRole`) para recolocar uma entrada da DLQ como pendente na outbox ([09:18–09:19 Diego/Larissa](../TRANSCRICAO.md#L114-L116), [09:35–09:36 Larissa/Sofia](../TRANSCRICAO.md#L204-L212)).
+- **RF16:** Registrar em log de auditoria a identidade do administrador que executou cada replay de DLQ ([09:36 Sofia](../TRANSCRICAO.md#L210)).
 
-### F08. Replay administrativo
+## 7. Requisitos não funcionais
 
-- Como administrador, quero recolocar uma falha na fila após a recuperação do destino e deixar registrada a minha intervenção.
+| ID | Categoria | Requisito | Origem |
+| --- | --- | --- | --- |
+| **RNF01** | Latência | Entrega ao receptor saudável abaixo de **10 segundos** no fluxo normal (polling de 2 s). | [09:02 Marcos](../TRANSCRICAO.md#L22), [09:10 Larissa](../TRANSCRICAO.md#L68) |
+| **RNF02** | Isolamento e disponibilidade | Zero chamadas HTTP na transação de pedidos; worker em processo separado (reinícios da API não derrubam o worker); timeout HTTP de **10 s** por tentativa. | [09:04 Bruno](../TRANSCRICAO.md#L32), [09:11 Diego](../TRANSCRICAO.md#L70), [09:42 Diego](../TRANSCRICAO.md#L250) |
+| **RNF03** | Limite de payload | Tamanho máximo de **64 KB** por evento; caso exceda, sinalizar erro sem truncar e sem enviar. | [09:23–09:24 Sofia/Diego/Larissa](../TRANSCRICAO.md#L140-L144) |
+| **RNF04** | Segurança | HTTPS obrigatório nas URLs cadastradas; HMAC-SHA256 com secret única por endpoint; rotação com grace period de 24 h; ocultação de secrets nos logs Pino; role `ADMIN` e auditoria no replay. | [09:19–09:23 Sofia](../TRANSCRICAO.md#L118-L138), [09:36 Sofia](../TRANSCRICAO.md#L210), [`logger/index.ts`](../src/shared/logger/index.ts#L4-L11) |
+| **RNF05** | Manutenibilidade e padrões | Novo módulo `src/modules/webhooks` seguindo a arquitetura do OMS (`AppError` com prefixo `WEBHOOK_`, Zod, `errorMiddleware`, Pino, UUIDs e mesmo MySQL/Prisma). | [09:27–09:30 Bruno/Larissa](../TRANSCRICAO.md#L162-L180), [09:51 Larissa](../TRANSCRICAO.md#L304) |
 
-## 6. Funcionalidades e requisitos
+## 8. Decisões e trade-offs principais
 
-### Escopo incluído e requisitos funcionais
-
-A primeira entrega inclui somente notificações de saída de
-`order.status_changed`. A mudança de status já existe no OMS. Os requisitos
-de webhooks a seguir descrevem o comportamento a implementar.
-As [oito operações de API](FDD.md#62-gestão-histórico-retry-manual-e-replay) usam a base `/api/v1` e JWT
-de usuário. Os caminhos de histórico e replay vêm da [reunião](../TRANSCRICAO.md#L184-L216).
-A [revisão da RFC](RFC.md#janela-de-recuperação-e-retry-manual) acrescentou
-o retry manual e definiu a [rota de troca de segredo](RFC.md#rotação-planejada-e-emergencial).
-Os demais caminhos e exemplos de resposta do FDD são propostas.
-
-**Acesso por cliente.** Conforme a [decisão de autorização da RFC](RFC.md#autorização-por-tenant),
-cada conta de usuário exige vínculo explícito com um único cliente (tenant).
-Uma pessoa que atende dois tenants precisa de duas contas distintas.
-Somente a equipe de Segurança atribui os papéis `OPERATOR` e `ADMIN`.
-Ambos permitem gerir endpoints, consultar entregas e realizar a rotação
-planejada no próprio tenant. A rotação emergencial, o retry manual e o replay
-exigem `ADMIN`. Sem vínculo ou fora desse tenant, negar as oito operações.
-
-### F01. Mudança de status e estoque
-
-**Fornece**
-- Pedido, cliente, número, total em centavos, status de origem e destino na transação (F04).
-
-**Capacidades**
-
-- **RF01** — Preservar o [fluxo do OMS](../src/modules/orders/order.status.ts) em
-  `PATCH /api/v1/orders/:id/status`. A sequência é `PENDING → PAID → PROCESSING → SHIPPED → DELIVERED`.
-  Os três primeiros estados admitem `CANCELLED`. Pagamento debita o estoque.
-  Cancelamento a partir de `PAID` ou `PROCESSING` repõe as unidades.
-
-**Experiência** — O operador informa `toStatus` e recebe o pedido atualizado
-com o histórico. O envio externo não altera essa resposta.
-
-**Tratamento de erros** — Pedido inexistente retorna 404. Mudança repetida ou
-inválida retorna 409 `INVALID_STATUS_TRANSITION`. Estoque insuficiente retorna
-422 `INSUFFICIENT_STOCK`. Nenhum desses casos registra uma nova transição.
-
-### F02. Gestão de endpoints e filtros
-
-**Fornece**
-- Identificador do endpoint, cliente responsável e segredo inicial protegido (F03).
-- Identificador do endpoint e cliente responsável (F07).
-- Cliente, identificador do endpoint, indicador de atividade e status assinados (F04).
-- Identificador do endpoint, tenant, estado do cadastro e URL HTTPS vigente (F05).
-- Identificador do endpoint, tenant, estado do cadastro e instante da remoção (F06).
-- Identificador do endpoint, tenant e estado do cadastro (F08).
-
-**Capacidades**
-
-- **RF02** — Permitir que usuários autenticados com papel `OPERATOR` ou `ADMIN` cadastrem por `POST`
-  uma URL HTTPS e uma lista de status de destino. Informar `customer_id` no
-  caminho ou corpo. O OMS gera e devolve um segredo exclusivo por endpoint.
-- **RF03** — Listar por `GET` as configurações do cliente autorizado, com
-  identificação, URL, atividade e filtros, sem revelar os segredos.
-- **RF04** — Permitir editar URL, filtros e atividade por `PATCH`. Aplicar
-  filtros apenas a novas publicações. Usar a URL HTTPS vigente também para
-  avisos anteriores. Desativar o endpoint suspende envios e novas publicações
-  para ele. A reativação retoma automaticamente as pendências elegíveis,
-  sem gerar avisos retroativos.
-- **RF05** — Remover por `DELETE` o endpoint indicado. Excluí-lo das próximas
-  publicações e mover suas pendências para a DLQ, inclusive as pausadas.
-  Preservar o histórico e o vínculo dos eventos com o cadastro original.
-
-**Experiência** — O integrador guarda o segredo recebido na criação e confere
-na listagem se o destino de logística assina `SHIPPED` e `DELIVERED`. Pode
-pausá-lo e reativá-lo sem alterar o destino de pagamentos.
-
-**Tratamento de erros** — Sem JWT válido, retornar 401. Recusar URL HTTP
-na criação e na edição com indicação de que HTTPS é obrigatório. Rejeitar
-status desconhecido sem salvar alterações. Impedir acesso aos dados de outro cliente.
-
-### F03. Rotação de segredo
-
-**Consome**
-- F02 — Identificador do endpoint, cliente responsável e segredo inicial protegido.
-
-**Fornece**
-- Credenciais válidas do endpoint e expiração do segredo anterior (F05).
-
-**Capacidades**
-
-- **RF06** — Permitir a troca do segredo de um único endpoint por
-  `POST /api/v1/webhooks/:id/rotate-secret`. Devolver o novo segredo
-  ao solicitante autorizado por HTTPS. Auditar ator, tenant, endpoint,
-  modalidade, instante e requisição sem registrar segredos ou assinaturas.
-  - **Planejada.** Sem corpo, manter as duas chaves válidas por
-    [24 horas](../TRANSCRICAO.md#L126-L134). Depois, somente a nova vale.
-  - **Emergencial.** Com `{"mode":"emergency"}`, exigir `ADMIN` e revogar
-    imediatamente todas as chaves anteriores do endpoint, mesmo durante
-    uma troca planejada.
-
-**Experiência** — Na troca planejada, o cliente migra o receptor dentro da
-janela. Em incidente, o cliente desabilita imediatamente a validação com as
-chaves anteriores e instala a nova. A proteção depende da revogação também
-no receptor.
-
-**Tratamento de erros** — Recusar token inválido, cadastro inexistente,
-modalidade inválida ou acesso indevido sem emitir ou alterar credenciais.
-Se o receptor rejeitar entregas durante a atualização, aplicar as regras
-de retry, DLQ e replay. Cada nova tentativa usa apenas as chaves vigentes.
-
-### F04. Publicação e registro da transição
-
-**Consome**
-- F01 — Pedido, cliente, número, total em centavos, status de origem e destino na transação.
-- F02 — Cliente, identificador do endpoint, indicador de atividade e status assinados.
-
-**Fornece**
-- Evento pendente com UUID, endpoint, instante de criação e corpo original (F05).
-
-**Capacidades**
-
-- **RF07** — Selecionar na mudança de status os endpoints ativos do cliente
-  do pedido inscritos no novo status. Sem interessados, confirmar a mudança
-  sem publicar. Registrar todas as notificações devidas na mesma transação
-  do pedido, do histórico e do estoque.
-- **RF08** — Gravar na fila persistente (outbox) o JSON da transição no
-  momento em que ocorre. Preservar o conteúdo nas retentativas automáticas,
-  no retry manual e no replay da DLQ, inclusive se o pedido mudar novamente ou for excluído após cancelamento.
-
-| Dados do [evento](FDD.md#63-notificação-de-saída) | Significado |
-| --- | --- |
-| `event_id`, `event_type`, `timestamp` | UUID do evento, valor `order.status_changed` e instante da ocorrência em ISO 8601. |
-| `order_id`, `order_number`, `customer_id` | Identificação do pedido e do cliente. |
-| `from_status`, `to_status`, `total_cents` | Transição efetiva e total em centavos inteiros, sem a lista de itens. |
-
-**Experiência** — Se o cliente assina apenas `PAID` e `SHIPPED`, recebe dois
-avisos ao longo do fluxo até a expedição. O segundo registra
-`PROCESSING → SHIPPED`, mesmo que o primeiro ainda aguarde envio.
-
-**Tratamento de erros** — Falha ao consultar os assinantes ou gravar qualquer
-aviso devido reverte a transação inteira. Se o conteúdo exceder 64 KB,
-sinalizar erro sem truncar nem enviar. O FDD propõe verificar o tamanho
-antes da gravação e reverter a mudança nesse caso.
-
-### F05. Entrega assinada
-
-**Consome**
-- F02 — Identificador do endpoint, tenant, estado do cadastro e URL HTTPS vigente.
-- F03 — Credenciais válidas do endpoint e expiração do segredo anterior.
-- F04 — Evento pendente com UUID, endpoint, instante de criação e corpo original.
-
-**Fornece**
-- Evento, endpoint, corpo original, número da tentativa, resultado, motivo e horário da falha (F06).
-- Evento, endpoint, horário, conteúdo enviado, resultado, resposta e duração da tentativa (F07).
-
-**Capacidades**
-
-- **RF09** — Após o commit, um único processo independente da API (worker)
-  consulta a outbox a cada 2 s. Processa pequenos lotes de pendências
-  elegíveis, as mais antigas primeiro, em ordem por pedido no fluxo normal.
-  Enviar `PROCESSING` assim que elegível, mesmo com `PAID` em espera para
-  o mesmo pedido e destino. Manter os retries e o replay de `PAID`.
-  Antes de cada envio, aplicar a [questão 6 da RFC](RFC.md#mudanças-no-destino)
-  ao cadastro original do tenant, inclusive no retry manual e no replay.
-- **RF10** — Enviar o JSON por HTTPS. Incluir `Content-Type: application/json`,
-  `X-Webhook-Id` com o cadastro, `X-Event-Id` igual a `event_id`,
-  `X-Timestamp` com a hora do envio e `X-Signature` com um HMAC-SHA256
-  dos bytes exatos do corpo por chave válida daquele endpoint. Enviar
-  `v1=<nova>,v1=<anterior>` durante a rotação planejada e `v1=<atual>`
-  nos demais casos. Basta uma assinatura válida com uma chave vigente.
-- **RF11** — Admitir repetições (*at-least-once*). Manter o UUID e o corpo
-  nos envios automáticos, no retry manual e no replay. Cada nova transição
-  tem um UUID de evento distinto para o destino e conserva a identificação
-  do cliente e do pedido.
-
-**Experiência** — O receptor identifica o cadastro, valida o corpo bruto,
-confere os identificadores e consulta os eventos já processados. Se o UUID
-já produziu efeito, confirma o recebimento sem repetir a ação. O horário
-de envio fica fora da assinatura e sozinho não comprova a atualidade do aviso.
-
-Conforme a [questão 4 da RFC](RFC.md#ordem-de-envio-e-identidade-do-evento),
-o receptor acompanha o estado de cada par `(customer_id, order_id)`. Ao receber
-`PAID` depois de `PROCESSING`, registra o pagamento uma única vez e responde
-`2xx` sem regredir o pedido, mesmo se o UUID ainda for desconhecido.
-
-**Tratamento de erros** — Sem segredo utilizável, bloquear o envio. Se o corpo
-for adulterado, o receptor deve rejeitá-lo. Se faltar resposta após 10 s,
-registrar falha. Nenhum desses casos desfaz a mudança já confirmada.
-
-### F06. Retentativas e fila de falhas
-
-**Consome**
-- F02 — Identificador do endpoint, tenant, estado do cadastro e instante da remoção.
-- F05 — Evento, endpoint, corpo original, número da tentativa, resultado, motivo e horário da falha.
-
-**Fornece**
-- Entrada da fila de falhas com identificador, evento, endpoint, corpo, motivo e horário (F08).
-
-**Capacidades**
-
-- **RF12** — Considerar a entrega bem-sucedida somente quando o receptor responder com
-  um código final `2xx` (200 a 299). Qualquer outra resposta final ou
-  timeout de 10 s conta como falha. Não seguir redirecionamentos. Após
-  cada uma das cinco primeiras falhas automáticas, aguardar, respectivamente,
-  1 min, 5 min, 30 min, 2 h e 12 h. As esperas somam 14 h 36 min.
-  Durante a pausa, preservar contadores e agendamentos. Ao reativar,
-  liberar os envios vencidos e manter as esperas futuras.
-- **RF13** — Na sexta falha automática ou na remoção do endpoint, preservar
-  evento, conteúdo, motivo e horário na fila de falhas definitivas (DLQ).
-  A remoção encerra as pendências mesmo sem tentativa anterior e não conta
-  como falha HTTP.
-- **RF17** — A partir de 3 h da primeira falha, permitir a um `ADMIN` do tenant
-  solicitar **um retry manual por evento** que aguarda retentativa futura,
-  via `POST /api/v1/admin/webhooks/events/:event_id/retry`. Auditar a solicitação.
-  O worker reutiliza o UUID e o corpo. Essa tentativa extra não consome
-  o saldo automático. O sucesso cancela os envios restantes. A falha mantém
-  o horário original do próximo envio automático.
-
-**Experiência** — Se o receptor voltar após 3 h, o administrador pode usar
-o UUID do histórico para pedir um novo envio sem esperar as 11 h 36 min
-restantes no cronograma nominal. A resposta `202` confirma o agendamento.
-O resultado da tentativa fica disponível no histórico.
-
-**Tratamento de erros** — Recusar pedidos antecipados ou repetidos e eventos
-em processamento, entregues ou na DLQ. Uma resposta perdida pode gerar nova
-entrega com a mesma identidade. Se a gravação da falha definitiva falhar,
-preservar o evento para recuperação.
-
-### F07. Histórico de entregas
-
-**Consome**
-- F02 — Identificador do endpoint e cliente responsável.
-- F05 — Evento, endpoint, horário, conteúdo enviado, resultado, resposta e duração da tentativa.
-
-**Capacidades**
-
-- **RF14** — Exibir em `GET /api/v1/webhooks/:id/deliveries` as últimas
-  100 entregas do endpoint autorizado, com sucesso ou falha, conteúdo,
-  resposta e tempo de resposta. O FDD propõe uma linha por tentativa,
-  da mais recente à mais antiga.
-
-**Experiência** — O operador localiza o aviso pelo evento, compara o resultado
-com o registro do receptor e distingue uma resposta de erro de uma chamada
-sem resposta. O limite da consulta não determina por quanto tempo guardar os dados.
-
-**Tratamento de erros** — Recusar consulta sem JWT, impedir leitura de outro
-cliente e informar quando o cadastro não existir. Um endpoint sem entregas
-tem histórico vazio. O histórico não deve expor credenciais.
-
-### F08. Replay administrativo
-
-**Consome**
-- F02 — Identificador do endpoint, tenant e estado do cadastro.
-- F06 — Entrada da fila de falhas com identificador, evento, endpoint, corpo, motivo e horário.
-
-**Capacidades**
-
-- **RF15** — Restringir `POST /api/v1/admin/webhooks/dead-letter/:id/replay`
-  a `ADMIN` do tenant da entrada. Recolocar o evento como pendente na outbox
-  com o mesmo `event_id` e corpo original para envio pelo worker.
-  Se o endpoint estiver inativo, aguardar a reativação para enviar.
-  Se tiver sido removido, manter a entrada na DLQ sem redirecionar o evento.
-- **RF16** — Registrar a identidade do administrador associada à entrada
-  reprocessada. Distinguir o registro da intervenção do histórico de entregas.
-
-**Experiência** — Após conferir a falha e a recuperação do destino, o
-administrador solicita o replay. A resposta confirma a recolocação na fila.
-O resultado do novo envio só fica disponível após a tentativa do worker.
-
-**Tratamento de erros** — Sem autenticação, retornar 401. Para `OPERATOR`,
-retornar 403. Uma entrada inexistente não gera pendência. Se a auditoria
-falhar, o FDD propõe reverter a recolocação.
-
-### Requisitos não funcionais
-
-| ID | Atributo | Condição de aceite |
+| Decisão | Trade-off principal | Registro |
 | --- | --- | --- |
-| RNF01 | Latência | Primeira chegada em menos de 10 s no fluxo normal. Medir separadamente espera na fila e tempo de chamada. |
-| RNF02 | Isolamento de falhas | Zero chamadas externas dentro da transação de pedidos. Reiniciar a API não interrompe o worker. Timeout de 10 s por tentativa. |
-| RNF03 | Integridade | Corpo de até 64 KB, sem truncamento. As retentativas automáticas, o retry manual e o replay conservam os bytes da ocorrência e o UUID. |
-| RNF04 | Confidencialidade | HTTPS obrigatório e segredo por endpoint. Não expor segredos em listagens, edição, histórico, auditoria ou logs. Isolar os dados por cliente. |
-| RNF05 | Compatibilidade e operação | Preservar o contrato de pedidos. Usar erros de domínio com prefixo `WEBHOOK_` e registrar o resultado de cada tentativa sem expor o conteúdo sensível. |
+| Outbox no MySQL em vez de HTTP síncrono ou Redis Streams | Mantém atomicidade sem nova infra, ao custo de escritas extras na transação de pedidos e crescimento da tabela no banco operacional. | [ADR-001](adrs/ADR-001-outbox-transacional-no-mysql.md) |
+| Worker em processo separado com polling de 2 s | Isola o ciclo de vida da API e evita gambiarras de trigger no MySQL, ao custo de latência base de até 2 s e limitação a single-worker sem ordenação global. | [ADR-002](adrs/ADR-002-worker-separado-com-polling.md) |
+| Backoff exponencial (`1m/5m/30m/2h/12h`) + DLQ separada | Cobre manutenções planejadas de horas sem acumular falhas eternas, exigindo replay manual após esgotamento e sem alerta por e-mail nesta fase. | [ADR-003](adrs/ADR-003-retry-com-backoff-e-dlq.md) |
+| HMAC-SHA256 com secret por endpoint e grace period de 24 h | Contém o raio de vazamento e permite migração sem downtime, exigindo gestão temporária de duas chaves e redaction em logs. | [ADR-004](adrs/ADR-004-hmac-sha256-por-endpoint.md) |
+| Entrega *at-least-once* com `X-Event-Id` | Evita coordenação distribuída complexa, transferindo a responsabilidade de deduplicação para o sistema receptor. | [ADR-005](adrs/ADR-005-entrega-at-least-once.md) |
+| Reuso dos padrões existentes em `src/modules/webhooks` | Reduz curva de aprendizado e tempo de entrega, mantendo fronteira limpa via `publishWebhookEvent(tx, ...)`. | [ADR-006](adrs/ADR-006-modulo-de-webhooks.md) |
+| JWT com `customer_id` explícito no CRUD e `ADMIN` no replay | Reutiliza autenticação existente dentro do prazo, deixando endurecimento de isolamento por cliente para alinhamento na RFC/fases seguintes. | [ADR-007](adrs/ADR-007-autorizacao-e-replay-administrativo.md) |
+| Snapshot renderizado na inserção (sem `items`) | Preserva fidelidade histórica e evita leituras extras no worker, ao custo de armazenar o JSON por evento. | [ADR-008](adrs/ADR-008-snapshot-do-evento.md) |
 
-### Decisões e principais trade-offs
+## 9. Dependências
 
-| Decisão aceita | Benefício e custo |
-| --- | --- |
-| [ADR-001](adrs/0001-outbox-transacional-no-mysql.md) · Outbox no MySQL | O pedido e as notificações são confirmados juntos. A seleção e a gravação aumentam o trabalho na transação. |
-| [ADR-002](adrs/0002-worker-separado-com-polling.md) · Worker independente | O envio continua durante reinícios da API. Consultas a cada 2 s consomem recursos e a fila pode crescer. |
-| [ADR-003](adrs/0003-retry-com-backoff-e-dlq.md) · Recuperação limitada | Falhas transitórias têm nova chance. Indisponibilidades prolongadas exigem intervenção. |
-| [ADR-004](adrs/0004-hmac-sha256-por-endpoint.md) · Segredo por destino | Uma credencial comprometida afeta um cadastro. A assinatura dupla facilita a migração planejada. A revogação emergencial pode interromper entregas até o receptor instalar a nova chave. |
-| [ADR-005](adrs/0005-entrega-at-least-once.md) · Entrega com repetição | É possível recuperar uma confirmação perdida. O consumidor precisa deduplicar por evento e evitar regressões por pedido. |
-| [ADR-006](adrs/0006-modulo-de-webhooks.md) · Módulo do OMS | Reaproveita validação, erros e logs. O módulo precisa manter compatibilidade com a API existente. |
-| [ADR-007](adrs/0007-autorizacao-e-replay-administrativo.md) · Acesso por tenant | Um único tenant por conta simplifica o isolamento. Atender vários clientes exige contas distintas com papéis atribuídos por Segurança. |
-| [ADR-008](adrs/0008-snapshot-do-evento.md) · Conteúdo preservado | O aviso continua fiel à transição. Guardar o corpo aumenta o volume de dados persistidos. |
+### Parte 1. Dependências e prioridades entre funcionalidades
 
-### Riscos e mitigação
-
-As probabilidades são estimativas qualitativas do [FDD](FDD.md#12-riscos-e-mitigação) para revisão.
-
-| Risco | Probabilidade | Impacto | Mitigação |
+| ID | Funcionalidade | Prioridade | Depende de |
 | --- | --- | --- | --- |
-| Acesso a outro cliente ou replay indevido | Alta | Exposição de pedidos ou reenvio indevido | Validar o vínculo e a concessão de papéis. Testar com dois clientes e auditar cada replay. |
-| Troca de URL | Média | O novo receptor recebe eventos anteriores à alteração | Conferir a autorização do receptor para os dados históricos e restringir a edição ao tenant do cadastro. |
-| Destino lento ou acúmulo na fila | Alta | Atraso acima de 10 s e pressão sobre o banco de pedidos | Indexar pendências, medir a idade da mais antiga elegível e testar destinos rápidos e lentos juntos. |
-| Perda da confirmação | Média | Ação duplicada no sistema do cliente | Manter o UUID e orientar o receptor a verificar eventos processados antes de aplicar a mudança. |
-| Gravação parcial ou concorrente | Média | Divergência entre estoque, status e avisos | Compartilhar a transação, simular falha na segunda gravação e testar duas mudanças simultâneas. |
-| Vazamento de segredo | Média | Perda de confiança nos avisos do endpoint | Revogar imediatamente as chaves afetadas no OMS e no receptor, instalar o novo segredo e acompanhar as entregas. |
+| **F01** | Mudança de status e estoque *(existente)* | 1 | — |
+| **F02** | Gestão de endpoints e filtros | 1 | — |
+| **F03** | Rotação de secret por endpoint | 1 | F02 |
+| **F04** | Publicação transacional e snapshot do evento | 1 | F01, F02 |
+| **F05** | Entrega assíncrona assinada e at-least-once | 1 | F02, F03, F04 |
+| **F06** | Retentativas com backoff e DLQ | 1 | F05 |
+| **F07** | Histórico de entregas | 2 | F02, F05 |
+| **F08** | Replay administrativo e auditoria | 2 | F06 |
 
-## 7. Fora de escopo
+### Parte 2. Dependências técnicas, operacionais e de negócio
 
-- **Eventos e conteúdo** — Webhooks de entrada, eventos de criação ou exclusão,
-  o registro inicial de `PENDING` e o envio de itens do pedido.
-- **Canais e interface** — [E-mail em caso de falha e painel visual do cliente](../TRANSCRICAO.md#L218-L236).
-  Nesta fase, a gestão e a consulta são feitas pela API.
-- **Garantias e infraestrutura** — Entrega exatamente uma vez, ordenação global,
-  múltiplos workers, retentativas infinitas, HTTP síncrono na transação,
-  Redis Streams e disparo por trigger. Ver [alternativas da RFC](RFC.md#alternativas-consideradas).
-- **[Políticas adiadas](RFC.md#decisões-adiadas)** — Limites de envio por cliente dependem do volume
-  observado. Arquivamento e retenção ficam para outra fase. A sugestão de
-  [30 dias](../TRANSCRICAO.md#L54-L58) não estabelece prazo de retenção.
+- **Código e banco do OMS:** extensão de [`OrderService.changeStatus`](../src/modules/orders/order.service.ts#L126-L179), migração Prisma no MySQL 8.0, atualização de `redactPaths` no Pino ([`src/shared/logger/index.ts`](../src/shared/logger/index.ts#L4-L11)) e reutilização de `authenticate`/`requireRole` ([`src/middlewares/auth.middleware.ts`](../src/middlewares/auth.middleware.ts)).
+- **Alinhamento da RFC antes da codificação:** fechamento pela equipe das [questões em aberto do RFC](RFC.md#questões-em-aberto) (contagem de tentativas vs. intervalos, tratamento de códigos HTTP `3xx`/`4xx`, isolamento por tenant e eventos em voo).
+- **Revisão obrigatória de Segurança:** reserva mínima de **2 dias úteis** para Sofia revisar geração de secrets e assinatura HMAC antes do deploy, incluídos na estimativa de **3 sprints** ([09:46–09:47 Larissa/Sofia](../TRANSCRICAO.md#L272-L276)).
+- **Portal de desenvolvedor e clientes:** publicação de orientações de integração via API e deduplicação por `X-Event-Id` por Produto ([09:26](../TRANSCRICAO.md#L156), [09:40 Marcos](../TRANSCRICAO.md#L236)) e disponibilidade de receptores HTTPS nos clientes.
 
-## 8. Grafo de dependências
+### Parte 3. Ondas de execução e diagrama de dependências
 
-### Parte 1. Dependências e prioridades
-
-| # | Funcionalidade | Prioridade | Dependências |
-| --- | --- | --- | --- |
-| F01 | Mudança de status e estoque | 1 | Nenhuma |
-| F02 | Gestão de endpoints e filtros | 1 | Nenhuma |
-| F03 | Rotação de segredo | 1 | F02 |
-| F04 | Publicação e registro da transição | 1 | F01, F02 |
-| F05 | Entrega assinada | 1 | F02, F03, F04 |
-| F06 | Retentativas e fila de falhas | 1 | F02, F05 |
-| F07 | Histórico de entregas | 2 | F02, F05 |
-| F08 | Replay administrativo | 2 | F02, F06 |
-
-**Dependências do OMS e da operação**
-
-- O [serviço de pedidos](../src/modules/orders/order.service.ts#L126-L179)
-  fornece a transação de F01. A publicação de F04 precisa ocorrer dentro dela.
-  A [migração do esquema MySQL](FDD.md#41-persistência) precede a ativação dos webhooks.
-  API e worker usam o mesmo banco e instâncias separadas do Prisma.
-- A [autenticação existente](../src/middlewares/auth.middleware.ts) identifica
-  o usuário e permite exigir `ADMIN` com `requireRole`. O JWT não fornece
-  `customer_id`. Validar o vínculo de acesso e a atribuição de papéis antes
-  de liberar as operações afetadas.
-- O cliente disponibiliza um receptor HTTPS. Produto prevê publicar
-  [orientações de deduplicação](../TRANSCRICAO.md#L146-L158) no portal.
-  A [estimativa de três sprints](../TRANSCRICAO.md#L268-L278) inclui pelo
-  menos dois dias úteis para Sofia revisar a geração de segredos e as
-  assinaturas antes da implantação.
-
-### Parte 3. Ondas de execução
-
-A sequência abaixo é uma proposta derivada das dependências. As ondas indicam
-o que pode avançar em paralelo e podem ocupar parte de uma sprint ou várias delas. Na primeira,
-F01 já existe e serve de referência para os testes de regressão.
-
-- **Onda 1** — F01, F02
-- **Onda 2** — F03, F04
-- **Onda 3** — F05
-- **Onda 4** — F06, F07
-- **Onda 5** — F08
-
-### Parte 4. Legenda de prioridades
-
-- **1 — Essencial** para que o fluxo principal funcione.
-- **2 — Importante** para diagnóstico e recuperação. Integra a primeira entrega.
-- **3 — Desejável** para melhoria incremental.
-
-### Parte 5. Diagrama de dependências
-
-Cada seta liga um pré-requisito à funcionalidade que depende dele.
+- **Onda 1:** F01 *(regressão)*, F02
+- **Onda 2:** F03, F04
+- **Onda 3:** F05
+- **Onda 4:** F06, F07
+- **Onda 5:** F08
 
 ```mermaid
 graph TD
-  F01["F01 · Pedidos"] --> F04["F04 · Publicação"]
-  F02["F02 · Endpoints"] --> F03["F03 · Rotação"]
+  F01["F01 · Pedidos (existente)"] --> F04["F04 · Publicação e Snapshot"]
+  F02["F02 · Endpoints e Filtros"] --> F03["F03 · Rotação de Secret"]
   F02 --> F04
-  F02 --> F05["F05 · Entrega"]
+  F02 --> F05["F05 · Entrega Assinada"]
   F03 --> F05
   F04 --> F05
-  F05 --> F06["F06 · Retentativas"]
-  F02 --> F06
+  F05 --> F06["F06 · Retry e DLQ"]
   F02 --> F07["F07 · Histórico"]
   F05 --> F07
-  F06 --> F08["F08 · Replay"]
-  F02 --> F08
+  F06 --> F08["F08 · Replay Admin"]
 ```
 
-## 9. Critérios de aceitação
+### Parte 4. Legenda de prioridades
 
-### Estratégia de testes e validação
+- **1 — Essencial:** núcleo indispensável para publicar e entregar webhooks com segurança e resiliência.
+- **2 — Importante:** observabilidade para o cliente (histórico) e recuperação operacional (replay auditado), integrantes desta mesma entrega.
 
-Usar os [testes de pedidos](../tests/orders.test.ts) e de
-[autenticação](../tests/auth.test.ts) como referência para a regressão.
-Executar os cenários propostos no [FDD](FDD.md#11-critérios-de-aceite-técnicos) com Vitest,
-Supertest, MySQL isolado, relógio controlado para as esperas e receptor
-HTTPS de teste para observar chegadas, duplicatas e respostas perdidas.
+## 10. Riscos e mitigação
 
-No ensaio de carga, misturar destinos rápidos e lentos e explorar
-[50 mudanças em um minuto](../TRANSCRICAO.md#L224-L230). Comparar a latência
-da mudança de status com e sem assinantes, a idade da fila, a vazão e os
-timeouts. Esse volume é um cenário de teste. A equipe ainda não definiu uma
-vazão mínima. Antes da implantação, confirmar que Segurança concluiu a revisão e buscar
-segredos fictícios nos logs, com zero ocorrências esperadas.
+| Risco | Probabilidade | Impacto | Mitigação |
+| --- | --- | --- | --- |
+| **Atraso na entrega acima de 10 s por destinos lentos ou picos de volume** | Alta | Quebra da expectativa de tempo real dos clientes B2B | Polling de 2 s com índices em `(status, created_at)`, leitura em lotes pequenos, timeout de 10 s e teste de carga exploratório (50 mudanças/min). |
+| **Acesso cruzado entre clientes ou criação indevida de `ADMIN`** | Alta | Exposição de configurações/entregas ou replay não autorizado | Avaliar com Segurança na revisão da RFC o vínculo usuário–cliente e o bloqueio de `role: ADMIN` em `/auth/register` ([`auth.schemas.ts`](../src/modules/auth/auth.schemas.ts#L3-L8)). |
+| **Vazamento de secret em logs do OMS ou do cliente** | Média | Comprometimento da autenticidade das notificações do endpoint | Secret exclusiva por endpoint, rotação com grace period de 24 h, inclusão de `secret` em `redactPaths` do Pino e revisão de 2 dias úteis da Sofia. |
+| **Duplicação de efeitos no receptor em reentregas** | Média | Ações repetidas no ERP/logística do cliente | Preservar `X-Event-Id` entre tentativas e destacar a deduplicação no portal de desenvolvedor. |
+| **Crescimento contínuo da outbox no MySQL de pedidos** | Média | Aumento de custo de disco e degradação de leitura | Monitorar profundidade e tamanho das tabelas desde o início e planejar a política de arquivamento (30 dias) na fase seguinte. |
+| **Atraso frente ao prazo comercial da Atlas Comercial** | Média | Risco de migração do cliente para concorrente | Acompanhar o plano de 3 sprints (modelagem, worker/retry, CRUD/deliveries, integração/testes) preservando a janela final de 2 dias úteis de Segurança. |
 
-### F01. Mudança de status e estoque
+## 11. Critérios de aceitação
 
-- Em `PENDING → PAID`, verificar um débito e uma nova entrada de histórico.
-  Em `PAID → CANCELLED` ou `PROCESSING → CANCELLED`, verificar a reposição.
-- Repetir o status, tentar `PENDING → SHIPPED` e pagar sem estoque.
-  Esperar, respectivamente, 409, 409 e 422, sem alteração dos registros.
+- **F01 (Regressão de pedidos):** transições válidas debitam/repõem estoque e gravam histórico normalmente; transições inválidas (`409`) e falta de estoque (`422`) não geram notificações.
+- **F02 (Gestão de endpoints):** clientes autenticados conseguem criar (recebendo secret única), listar (sem expor secrets), editar e remover endpoints HTTPS com filtro de status; URLs `http://` são rejeitadas com erro de validação `WEBHOOK_INVALID_URL`.
+- **F03 (Rotação de secret):** a rotação gera nova secret e mantém a anterior válida em paralelo por 24 horas, expirando-a ao término da janela.
+- **F04 (Publicação e snapshot):** apenas endpoints ativos inscritos no novo status geram eventos na outbox; falhas de gravação na outbox revertem toda a transação do pedido; o payload contém os 9 campos definidos sem `items` e falha sem truncar acima de 64 KB.
+- **F05 (Entrega assinada):** o worker em processo separado entrega em `< 10 s` em fluxo normal, permanece ativo quando a API reinicia, assina com HMAC-SHA256 e envia os 5 cabeçalhos acordados com `X-Event-Id` preservado em repetições.
+- **F06 (Retry e DLQ):** chamadas sem resposta em 10 s falham e seguem o backoff exponencial (`1m/5m/30m/2h/12h`); ao esgotar o limite, o evento é salvo em `webhook_dead_letter` com payload, motivo e timestamp e não é mais retentado automaticamente.
+- **F07 (Histórico):** `GET /webhooks/:id/deliveries` retorna as últimas 100 entregas do endpoint com sucesso/falha, payload, resposta e tempo de resposta.
+- **F08 (Replay administrativo):** `POST /admin/webhooks/dead-letter/:id/replay` rejeita usuários sem role `ADMIN` (`403`), recoloca a entrada como pendente na outbox para usuários `ADMIN` e registra auditoria identificando quem executou o replay.
 
-### F02. Gestão de endpoints e filtros
+## 12. Estratégia de testes e validação
 
-- Exercitar criação, listagem, edição e remoção com os dois papéis autorizados.
-  Criar dois endpoints e conferir segredos diferentes. Editar um filtro e
-  remover o outro cadastro. A listagem deve refletir apenas o restante, sem segredo.
-- Sem JWT válido, obter 401 em cada uma das oito operações da API. Recusar
-  URL HTTP e status inválido sem gravar. Com dois clientes, impedir acesso
-  cruzado mesmo conhecendo o ID do cadastro.
-- Com as contas A1 e A2 da mesma pessoa, confirmar que A1 só acessa o
-  tenant 1 e A2 só acessa o tenant 2. Negar acesso à conta sem vínculo.
-  Verificar que o cadastro público não permite escolher o próprio papel.
-
-### F03. Rotação de segredo
-
-- Executar a rotação planejada com `OPERATOR` e com `ADMIN`. Em 23 h 59 min
-  59 s, validar a mesma entrega com cada chave separadamente. Ao completar
-  24 h, verificar uma única assinatura válida com a nova chave.
-- Durante a janela, solicitar rotação emergencial como `ADMIN` do tenant.
-  Verificar a rejeição imediata das duas credenciais anteriores no receptor
-  atualizado e o uso exclusivo da nova nos próximos envios, inclusive em
-  retry e replay. O segundo endpoint mantém a credencial original.
-- Negar a emergência a `OPERATOR` e ambas as modalidades a outro tenant.
-  Nenhuma recusa pode alterar ou revelar credenciais. Nas duas modalidades
-  aceitas, conferir a auditoria e a ausência de segredos em logs e registros.
-
-### F04. Publicação e registro da transição
-
-- Configurar dois destinos elegíveis, um inativo, um com outro filtro e um de
-  outro cliente. Observar exatamente dois avisos devidos. Sem elegíveis,
-  confirmar a mudança com zero avisos. Criar ou excluir o pedido não gera aviso.
-- Injetar falha na segunda gravação devida em pagamento e cancelamento com
-  reposição. Comparar pedido, histórico, estoque e outbox antes e depois.
-  Nenhuma alteração pode persistir.
-- Verificar os nove campos do evento e a ausência de `items`. Testar o limite
-  de 64 KB e um byte acima conforme a unidade aprovada. Acima do limite,
-  exigir erro e zero envios, inclusive de conteúdo truncado.
-
-### F05. Entrega assinada
-
-- Com o worker livre, conferir consultas a cada 2 s. Em fluxo normal, medir
-  chegada em menos de 10 s no receptor saudável. Reiniciar a API e confirmar
-  que o worker continua a processar as pendências.
-- Conferir os cinco cabeçalhos e a assinatura dos bytes recebidos. Alterar
-  um byte ou usar a chave de outro endpoint e verificar rejeição pelo receptor.
-- Perder a resposta após aplicar a mudança. Na repetição automática, observar
-  UUID e corpo idênticos, horário de envio atualizado e um único efeito.
-- Fazer `PAID` do pedido A falhar antes de chegar ao receptor. Entregar
-  `PROCESSING` de A antes do retry. No primeiro `PAID` recebido para A,
-  conferir UUID distinto de `PROCESSING`, resposta `2xx` e estado mantido
-  em `PROCESSING`. Um `PAID` do pedido B do mesmo cliente só atualiza B.
-
-### F06. Retentativas e fila de falhas
-
-- Desativar o endpoint durante uma espera e avançar o relógio além do
-  próximo envio. Verificar zero chamadas e contadores intactos. Reativar
-  e conferir a retomada no próximo ciclo elegível. Repetir com um horário
-  ainda futuro e verificar que o worker respeita a espera restante.
-- Confirmar que `200`, `202` e `204` do receptor encerram os envios.
-  Simular `302`, `400`, `401`, `429` e `503` antes de um `204` no sexto
-  envio. Conferir as cinco esperas, sem seguir o redirecionamento e sem
-  entrada na DLQ. Repetir com `404` persistente e verificar uma única
-  entrada na DLQ após a sexta falha automática.
-- Simular timeouts de 10 s. Sem intervenção, conferir seis envios automáticos
-  nos intervalos de RF12 e, após a sexta falha, conteúdo, motivo e horário
-  na DLQ. Não pode haver nova chamada automática sem replay.
-- Para o mesmo evento em espera, obter `409` em 2 h 59 min 59 s e `202` ao
-  completar 3 h desde a primeira falha. Duas solicitações simultâneas devem
-  gerar uma aceitação, um conflito, uma auditoria e um único envio extra.
-- Confirmar UUID e corpo idênticos no retry manual. Se houver sucesso,
-  avançar o relógio e verificar zero novos envios. Em falha, confirmar a
-  sexta tentativa automática no horário original e, se também falhar,
-  sete envios ao todo antes da DLQ.
-- Verificar `401` sem JWT, `403` para operador, `404` para evento ausente ou
-  de outro tenant e `409` para retry já solicitado, evento em processamento,
-  entregue ou na DLQ. Nenhuma recusa deve provocar envio.
-
-### F07. Histórico de entregas
-
-- Com 101 entregas para um destino, consultar as 100 mais recentes.
-  Conferir conteúdo, resultado, resposta quando houver e duração, inclusive
-  em timeout. Para um destino novo, esperar uma coleção vazia.
-- Consultar com usuário de outro cliente e verificar que nenhum registro
-  é exposto. Verificar também a ausência de segredos na consulta autorizada.
-
-### F08. Replay administrativo
-
-- Solicitar replay como `ADMIN` do tenant correto. Verificar o evento pendente e a auditoria
-  vinculada ao administrador e à entrada. Comparar `X-Event-Id`, `event_id`
-  e os bytes do corpo com o envio original. O receptor que já registrou
-  o pagamento deve responder `2xx` sem aplicar o efeito novamente.
-- Solicitar replay como `ADMIN` de outro tenant e verificar zero recolocações.
-- Repetir com `OPERATOR` e obter 403. Sem token ou com entrada inexistente,
-  observar zero recolocações. Um replay aceito sem identificação do ator
-  reprova o teste.
-
-### Integração entre funcionalidades
-
-| Fluxo | Verificação ponta a ponta |
-| --- | --- |
-| F02 → F03 | Validar a primeira assinatura com o segredo inicial do cadastro. Rotacionar somente a chave do ID selecionado pelo cliente autorizado. |
-| F01 → F04 | Comparar pedido, cliente, número, valor e estados do evento com a transição confirmada. Para cada rejeição de F01, observar zero publicações. |
-| F02 → F04 | Desativar um cadastro e alterar o filtro de outro. Verificar que a próxima mudança cria avisos somente para os endpoints ativos do cliente inscritos no novo status. |
-| F02 → F05 | Trocar a URL entre publicação e envio e antes de um retry. Só a URL vigente recebe o aviso, com o mesmo `X-Webhook-Id`, UUID e corpo. |
-| F02 → F06 | Remover o cadastro com avisos novos, em espera e pausados. Verificar uma entrada na DLQ por pendência com motivo e instante da remoção, sem chamada extra. |
-| F02 → F08 | Confirmar que um replay aguarda a reativação e usa a URL vigente. Ao recriar um endpoint removido com a mesma URL, verificar que o novo cadastro não recebe o replay anterior. |
-| F03 → F05 | Conferir o cabeçalho duplo na troca planejada e o simples após expiração ou emergência. Simular uma rejeição durante a troca e validar o retry com a nova chave, o mesmo UUID e o mesmo corpo. |
-| F04 → F05 | Avançar até `SHIPPED` antes do primeiro ciclo de envio, com filtro para `PAID` e `SHIPPED`. Conferir no destino a ordem normal, UUIDs distintos, corpos preservados e origem `PROCESSING` no segundo aviso. |
-| F05 → F06 | Interromper a resposta. Correlacionar evento, endpoint, corpo, número e resultado da tentativa com a espera contada desde a falha e o motivo registrado no esgotamento. |
-| F02 → F07 | Consultar o histórico pelo ID do cadastro e verificar que o resultado pertence exclusivamente ao destino e cliente autorizados. |
-| F05 → F07 | Comparar horário, corpo, resultado, resposta e duração de uma entrega confirmada e de uma tentativa sem resposta com os registros do worker. |
-| F06 → F08 | Identificar a entrada pelo evento, destino, motivo e horário. Após replay autorizado, conferir a preservação do UUID, do corpo e do vínculo com o cliente e o pedido, além da auditoria da entrada. |
+- **Regressão da base existente:** executar e manter verdes as suítes existentes [`tests/orders.test.ts`](../tests/orders.test.ts) e [`tests/auth.test.ts`](../tests/auth.test.ts) com Vitest, Supertest e MySQL isolado (atualizando a limpeza de tabelas em [`tests/setup.ts`](../tests/setup.ts)).
+- **Testes de integração e contrato:** cobrir todos os endpoints de webhooks, validação de URL HTTPS, omissão de secrets, autorização JWT/`requireRole('ADMIN')`, auditoria de replay e atomicidade/rollback de `OrderService.changeStatus`.
+- **Testes do worker e resiliência (com relógio controlado e receptor HTTPS local):** validar polling de 2 s, latência `< 10 s`, verificação de HMAC-SHA256 e rotação de 24 h, idempotência por `X-Event-Id`, timeout de 10 s, progressão de backoff, envio à DLQ e replay ponta a ponta.
+- **Ensaio exploratório de carga:** simular cenário de **50 mudanças de status em 1 minuto** ([09:38 Diego](../TRANSCRICAO.md#L224)) misturando destinos rápidos e lentos para observar latência de `changeStatus`, profundidade da fila e uso de conexões MySQL.
+- **Validação de segurança pré-deploy:** verificação automatizada de ausência de secrets nos logs Pino e revisão técnica obrigatória de **pelo menos 2 dias úteis** por Sofia sobre geração de secrets e HMAC ([09:46 Sofia](../TRANSCRICAO.md#L274)).
