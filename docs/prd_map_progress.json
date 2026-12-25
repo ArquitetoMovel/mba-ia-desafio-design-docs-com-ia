@@ -1,69 +1,69 @@
 {
-  "project": "Webhooks de mudança de status de pedidos",
+  "project": "Sistema de Webhooks de Notificação de Pedidos",
   "version": "1.0",
   "lang": "pt-BR",
   "prdPath": "docs/PRD.md",
-  "updatedAt": "2026-12-24T21:52:56Z",
+  "updatedAt": "2026-12-25T13:35:00Z",
   "features": [
     {
       "id": "F01",
-      "name": "Mudança de status e estoque",
+      "name": "Mudança de status e controle de estoque",
       "status": "done",
       "wave": 1,
       "priority": 1,
       "specPath": "",
-      "updatedAt": "2026-12-23T00:15:41Z",
-      "note": "Implementada em src/modules/orders/order.service.ts e src/modules/orders/order.status.ts, com cenários em tests/orders.test.ts. A publicação de webhooks pertence a F04."
+      "updatedAt": "2026-12-25T13:35:00Z",
+      "note": "Implementada em src/modules/orders/order.service.ts e src/modules/orders/order.status.ts, com cobertura em tests/orders.test.ts. A publicação de webhooks integra em F04."
     },
     {
       "id": "F02",
-      "name": "Gestão de endpoints e filtros",
+      "name": "Gestão de endpoints e filtros de eventos",
       "status": "todo",
       "wave": 1,
       "priority": 1,
       "specPath": "",
-      "updatedAt": "2026-12-24T21:52:56Z",
-      "note": "O JWT em src/middlewares/auth.middleware.ts identifica o usuário. O ADR-007 exige vínculo explícito com um único tenant por conta e papéis atribuídos exclusivamente pela equipe de Segurança. O CRUD de webhooks ainda não existe. RF04 e RF05 distinguem edição, pausa reversível e remoção do cadastro."
+      "updatedAt": "2026-12-25T13:35:00Z",
+      "note": "RF02 a RF05 (ADR-006 e ADR-007). CRUD autenticado com JWT e customer_id explícito no path ou body, URL HTTPS validada via Zod e filtros por status de destino. Isolamento por tenant e endurecimento de papéis permanecem em aberto na RFC."
     },
     {
       "id": "F03",
-      "name": "Rotação de segredo",
+      "name": "Rotação de secret por endpoint",
       "status": "todo",
       "wave": 2,
       "priority": 1,
       "specPath": "",
-      "updatedAt": "2026-12-24T21:25:54Z",
-      "note": "RF06 (ADR-004 e ADR-007). Rotação planejada por OPERATOR ou ADMIN com janela de 24 h. Emergência exclusiva de ADMIN do tenant revoga imediatamente todas as chaves anteriores do endpoint. Auditar ambas as modalidades sem expor segredos."
+      "updatedAt": "2026-12-25T13:35:00Z",
+      "note": "RF06 (ADR-004). Rotação via API com grace period de 24 horas em paralelo entre a secret antiga e a nova. Revisão de segurança obrigatória de 2 dias úteis por Sofia antes do deploy."
     },
     {
       "id": "F04",
-      "name": "Publicação e registro da transição",
+      "name": "Publicação transacional e snapshot do evento",
       "status": "todo",
       "wave": 2,
       "priority": 1,
       "specPath": "",
-      "updatedAt": "2026-12-24T21:52:56Z",
-      "note": "RF07 e RF08 (ADR-008). Publicar apenas para endpoints ativos na transição. Manter o UUID, o corpo e o vínculo ao cadastro original. A reativação não cria eventos retroativos."
+      "updatedAt": "2026-12-25T13:35:00Z",
+      "note": "RF07 e RF08 (ADR-001 e ADR-008). Função publishWebhookEvent(tx, order, fromStatus, toStatus) dentro da transação de changeStatus, filtro por status na inserção, ID UUID, snapshot enxuto sem items e limite de 64 KB."
     },
     {
       "id": "F05",
-      "name": "Entrega assinada",
+      "name": "Entrega assíncrona assinada e at-least-once",
       "status": "todo",
       "wave": 3,
       "priority": 1,
       "specPath": "",
-      "updatedAt": "2026-12-24T21:52:56Z",
-      "note": "RF09, RF10 e RF11 (ADR-002, ADR-004 e ADR-005). Usar X-Signature com duas assinaturas v1 durante a troca planejada e uma nos demais casos. Consultar a URL e as chaves vigentes a cada envio do mesmo cadastro. Pausar se inativo e retomar automaticamente as pendências elegíveis na reativação. Enviar PROCESSING assim que elegível, mantendo os retries de PAID. O receptor deduplica por event_id e trata avisos tardios sem regredir o estado de cada par (customer_id, order_id)."
+      "updatedAt": "2026-12-25T13:35:00Z",
+      "note": "RF09 a RF11 (ADR-002, ADR-004 e ADR-005). Worker separado (src/worker.ts / npm run worker) em polling de 2 s, single-worker, assinatura HMAC-SHA256 e entrega at-least-once com X-Event-Id."
     },
     {
       "id": "F06",
-      "name": "Retentativas e fila de falhas",
+      "name": "Retentativas com backoff e Dead Letter Queue (DLQ)",
       "status": "todo",
       "wave": 4,
       "priority": 1,
       "specPath": "",
-      "updatedAt": "2026-12-24T21:52:56Z",
-      "note": "RF12, RF13 e RF17 (ADR-003 e ADR-007). Até 6 envios automáticos em 14 h 36 min de espera e 1 retry extra por evento em espera, solicitado por ADMIN do tenant a partir de 3 h da primeira falha. Falha manual mantém o agendamento. Só 2xx confirma a entrega. Demais respostas seguem a janela, sem redirecionamento. Pausas preservam horários e contadores. DLQ na sexta falha automática ou na remoção do endpoint, inclusive para pendências pausadas."
+      "updatedAt": "2026-12-25T13:35:00Z",
+      "note": "RF12 e RF13 (ADR-003). Timeout HTTP de 10 s, backoff exponencial 1m/5m/30m/2h/12h com limite de 5 tentativas conforme a reunião e persistência em tabela separada webhook_dead_letter. Pontos de detalhe em aberto na RFC."
     },
     {
       "id": "F07",
@@ -72,20 +72,29 @@
       "wave": 4,
       "priority": 2,
       "specPath": "",
-      "updatedAt": "2026-12-23T00:15:41Z",
-      "note": "A consulta do histórico depende da autorização por cliente."
+      "updatedAt": "2026-12-25T13:35:00Z",
+      "note": "RF14. Endpoint GET /webhooks/:id/deliveries exibindo as últimas 100 entregas com sucesso/falha, payload, resposta e tempo de resposta."
     },
     {
       "id": "F08",
-      "name": "Replay administrativo",
+      "name": "Replay administrativo e auditoria",
       "status": "todo",
       "wave": 5,
       "priority": 2,
       "specPath": "",
-      "updatedAt": "2026-12-24T21:52:56Z",
-      "note": "Replay restrito a ADMIN do tenant da entrada, com papel atribuído por Segurança. O cadastro atual em src/modules/auth/auth.schemas.ts ainda aceita ADMIN. RF15 e ADR-005 preservam o UUID e o corpo original no replay da DLQ. Usar a URL vigente, aguardar reativação se inativo e manter a entrada na DLQ se removido."
+      "updatedAt": "2026-12-25T13:35:00Z",
+      "note": "RF15 e RF16 (ADR-003 e ADR-007). Endpoint POST /admin/webhooks/dead-letter/:id/replay restrito à role ADMIN via requireRole e com log obrigatório de auditoria de quem realizou o replay."
     }
   ],
-  "decisions": [],
-  "notes": "Escopo de docs/RFC.md. As seis questões da revisão foram resolvidas. Volume e retenção permanecem adiados na seção 7 do PRD. A primeira onda inclui a transição de pedidos já existente."
+  "decisions": [
+    "docs/adrs/ADR-001-outbox-transacional-no-mysql.md",
+    "docs/adrs/ADR-002-worker-separado-com-polling.md",
+    "docs/adrs/ADR-003-retry-com-backoff-e-dlq.md",
+    "docs/adrs/ADR-004-hmac-sha256-por-endpoint.md",
+    "docs/adrs/ADR-005-entrega-at-least-once.md",
+    "docs/adrs/ADR-006-modulo-de-webhooks.md",
+    "docs/adrs/ADR-007-autorizacao-e-replay-administrativo.md",
+    "docs/adrs/ADR-008-snapshot-do-evento.md"
+  ],
+  "notes": "Escopo estritamente rastreável à TRANSCRICAO.md e ao código existente. Pontos não decididos na reunião permanecem em aberto em docs/RFC.md. Alertas por e-mail, painel visual, rate limiting e arquivamento (30 dias) estão fora desta fase."
 }
